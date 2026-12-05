@@ -79,10 +79,18 @@ sub connect_to_rabbit{
         durable => 0,
         exclusive => 0,
         type => undef,
+        heartbeat => undef,
+        connect_timeout => 0,
         @_
     );
 
     my $cv = AnyEvent->condvar;
+
+    # Heartbeat interval (seconds) to request from the broker.  If unset, the
+    # broker's own proposal is used (which is 0, i.e. none, if the broker is
+    # configured that way).
+    my %tune;
+    $tune{'heartbeat'} = $args{'heartbeat'} if defined $args{'heartbeat'};
 
     my $ar = AnyEvent::RabbitMQ->new->load_xml_spec()->connect(
         host => $args{'host'},
@@ -96,10 +104,27 @@ sub connect_to_rabbit{
         on_failure => $args{'on_failure'}(cv => $cv, obj => $args{'obj'}),
         on_read_failure => $args{'on_read_failure'}(cv => $cv, obj => $args{'obj'}),
         on_return  => $args{'on_return'}(cv => $cv, obj => $args{'obj'}),
-        on_close   => $args{'on_close'}(obj => $args{'obj'})
+        on_close   => $args{'on_close'}(obj => $args{'obj'}),
+        (%tune ? (tune => \%tune) : ()),
     );
 
+    # AnyEvent::RabbitMQ's timeout only covers the TCP connect.  A peer that
+    # accepts the connection but never answers the AMQP handshake (or any later
+    # setup step) would otherwise leave us blocked in recv() forever, so put a
+    # deadline on the whole setup.
+    my $deadline;
+    if ($args{'connect_timeout'}) {
+        $deadline = AnyEvent->timer(
+            after => $args{'connect_timeout'},
+            cb    => sub {
+                $args{'obj'}->logger->error("Timed out after " . $args{'connect_timeout'}
+                                            . "s setting up the RabbitMQ connection");
+                $cv->send(0);
+            });
+    }
+
     my $status = $cv->recv();
+    undef $deadline;
     if (!$status) {
         return;
     }

@@ -90,6 +90,8 @@ main();
 =item topic
 =item exchange
 =item auto_reconnect
+=item heartbeat
+=item connect_timeout
 =item on_success
 =item on_failure
 =item on_read_failure
@@ -120,6 +122,8 @@ has queue_name => (is => 'rwp');
 has topic => (is => 'rw', required => 1);
 has exchange => (is => 'rwp', required => 1);
 has auto_reconnect => (is => 'rw', default => 0);
+has heartbeat => (is => 'rwp');
+has connect_timeout => (is => 'rwp', default => 30);
 has on_success => (is => 'rwp', default => sub { return \&GRNOC::RabbitMQ::channel_creator }, required => 1);
 has on_failure => (is => 'rwp', default => sub { return \&GRNOC::RabbitMQ::on_failure_handler}, required => 1);
 has on_read_failure => (is => 'rwp', default => sub { return \&GRNOC::RabbitMQ::on_failure_handler}, required => 1);
@@ -159,6 +163,8 @@ sub _connect{
         pass => $self->pass,
         vhost => $self->vhost,
         timeout => $self->timeout,
+        heartbeat => $self->heartbeat,
+        connect_timeout => $self->connect_timeout,
         prefetch_count => $self->prefetch_count,
         tls => 0,
         exchange => $self->exchange,
