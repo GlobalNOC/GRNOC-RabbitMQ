@@ -316,7 +316,8 @@ sub _return_error{
     $rabbit_mq_connection->publish( exchange => $reply_to->{'exchange'},
 				    routing_key => $reply_to->{'routing_key'},
 				    header => {'correlation_id' => $reply_to->{'correlation_id'}},
-				    body => JSON::XS::encode_json(\%error));
+				    body => JSON::XS::encode_json(\%error),
+				    on_inactive => sub { $self->logger->error("RabbitMQ channel is flow-controlled, unable to send error reply"); });
     $rabbit_mq_connection->ack();
 }
 

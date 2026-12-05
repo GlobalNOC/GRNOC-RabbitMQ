@@ -374,14 +374,20 @@ sub AUTOLOAD{
 
     if(defined($params->{'no_reply'}) && $params->{'no_reply'} == 1){
         delete $params->{'no_reply'};
+        my $sent = 1;
         $self->channel->publish(
             exchange => $self->exchange,
             routing_key => $self->topic . "." . $name,
             header => {
                 no_reply => 1,
             },
-            body => encode_json($params)
+            body => encode_json($params),
+            on_inactive => sub { $sent = 0 },
             );
+        if (!$sent) {
+            $self->logger->warn("RabbitMQ channel is flow-controlled, unable to send $name");
+            return;
+        }
         return 1;
     }else{
         delete $params->{'no_reply'};
@@ -401,6 +407,9 @@ sub AUTOLOAD{
         
         $self->logger->debug("Correlation ID: " . $corr_id);
         
+        # publish() croaks on a flow-controlled channel unless told what to do
+        # instead.  Fail this call rather than throwing into the caller.
+        my $inactive = 0;
         $self->channel->publish(
             exchange => $self->exchange,
             routing_key => $self->topic . "." . $name,
@@ -408,9 +417,21 @@ sub AUTOLOAD{
                 reply_to => $self->callback_queue,
                 correlation_id => $corr_id,
             },
-            body => encode_json($params)
+            body => encode_json($params),
+            on_inactive => sub { $inactive = 1 },
             );
-        
+
+        if ($inactive) {
+            delete $self->pending_responses->{$corr_id};
+            $self->logger->warn("RabbitMQ channel is flow-controlled, unable to send $name");
+            my $err = {error => "RabbitMQ channel is flow-controlled"};
+            if ($do_async) {
+                $self->_call_later($callback, $err);
+                return;
+            }
+            return $err;
+        }
+
 	# Make sure AnyEvent knows where now is before we make a timer, anything
 	# calling this might have been doing sleeps or other event control
 	AnyEvent->now_update;
@@ -461,18 +482,32 @@ sub _fail_call {
 
     my $cb = $params{'async_callback'};
     if (ref($cb) eq 'CODE') {
-        # Never call back from inside the call itself, so async callers see
-        # the same ordering whether or not the connection is up.
-        my $t;
-        $t = AnyEvent->timer( after => 0,
-                              cb => sub {
-                                  undef $t;
-                                  eval { &$cb({error => "Not connected to RabbitMQ"}); 1 } or do {
-                                      $self->logger->error("Error in callback for failed call to $name: " . ($@ || 'unknown error'));
-                                  };
-                              });
+        $self->_call_later($cb, {error => "Not connected to RabbitMQ"});
     }
 
+    return;
+}
+
+=head2 _call_later
+
+Calls $cb with $result from the event loop rather than from the current call
+stack, so async callers see the same ordering whether or not a call could be
+made, and an exception in the callback is logged rather than propagated.
+
+=cut
+sub _call_later {
+    my $self   = shift;
+    my $cb     = shift;
+    my $result = shift;
+
+    my $t;
+    $t = AnyEvent->timer( after => 0,
+                          cb => sub {
+                              undef $t;
+                              eval { &$cb($result); 1 } or do {
+                                  $self->logger->error("Error in callback for failed call: " . ($@ || 'unknown error'));
+                              };
+                          });
     return;
 }
 
