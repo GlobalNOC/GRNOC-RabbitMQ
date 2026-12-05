@@ -126,6 +126,12 @@ sub on_close_handler{
     return sub {
         my $obj = $params{'obj'};
         $obj->logger->error("Connection to RabbitMQ Closed");
+
+        # Without a channel the object cannot send or receive anything, even if
+        # the underlying connection is still open, so report it as disconnected.
+        $obj->_set_connected(0);
+        $obj->_fail_all_pending("Channel to RabbitMQ closed") if $obj->can('_fail_all_pending');
+
         if($obj->consuming){
             $obj->stop_consuming();
         }
@@ -143,6 +149,7 @@ sub on_client_close_handler{
         my $obj = $params{'obj'};
         $obj->logger->error("Connection to RabbitMQ Closed");
         $obj->_set_connected(0);
+        $obj->_fail_all_pending("Connection to RabbitMQ closed") if $obj->can('_fail_all_pending');
     };
 
 }

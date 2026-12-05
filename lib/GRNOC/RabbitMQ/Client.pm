@@ -315,19 +315,19 @@ sub AUTOLOAD{
     if(!$self->connected){
         $self->logger->debug("Not connected to rabbit.");
 
+        my $reconnected = 0;
         if($self->auto_reconnect()){
             $self->logger->debug("Attempting to reconnect to Rabbit.");
 
             #--- try to reconnect, error out if we can't
-            my $res = $self->_connect();
-
-            if(!$res){
-                return;
-            }
+            $reconnected = $self->_connect();
         }
         else{
-            $self->logger->debug('Auto Reconnect disabled. Returning.');
-            return;
+            $self->logger->debug('Auto Reconnect disabled.');
+        }
+
+        if(!$reconnected){
+            return $self->_fail_call($name, @_);
         }
     }
     
@@ -412,6 +412,71 @@ sub AUTOLOAD{
         
         $self->logger->debug("Moving on...")
     }
+}
+
+=head2 _fail_call
+
+Called when an RPC is attempted while the client is not connected.  A caller
+that passed an async_callback is always called back (with an error), so it
+is never left waiting for a reply that cannot come.  Previously the call was
+dropped silently and the callback never ran.
+
+=cut
+sub _fail_call {
+    my $self = shift;
+    my $name = shift;
+    my %params = @_;
+
+    $self->logger->warn("Not connected to RabbitMQ, unable to call $name");
+
+    my $cb = $params{'async_callback'};
+    if (ref($cb) eq 'CODE') {
+        # Never call back from inside the call itself, so async callers see
+        # the same ordering whether or not the connection is up.
+        my $t;
+        $t = AnyEvent->timer( after => 0,
+                              cb => sub {
+                                  undef $t;
+                                  eval { &$cb({error => "Not connected to RabbitMQ"}); 1 } or do {
+                                      $self->logger->error("Error in callback for failed call to $name: " . ($@ || 'unknown error'));
+                                  };
+                              });
+    }
+
+    return;
+}
+
+=head2 _fail_all_pending
+
+Completes every in-flight request with an error.  Used when the connection or
+channel is lost: no reply can arrive any more, so waiting out each request's
+timeout only delays the caller.
+
+=cut
+sub _fail_all_pending {
+    my $self = shift;
+    my $reason = shift || "Connection to RabbitMQ lost";
+
+    my $pending = $self->pending_responses;
+    return if !$pending;
+
+    my @cbs;
+    foreach my $corr_id (keys %$pending) {
+        my $entry = delete $pending->{$corr_id};
+        push(@cbs, $entry->{'cb'}) if ($entry && $entry->{'cb'});
+    }
+    return if !@cbs;
+
+    my $t;
+    $t = AnyEvent->timer( after => 0,
+                          cb => sub {
+                              undef $t;
+                              foreach my $cb (@cbs) {
+                                  eval { &$cb({error => $reason}); 1 } or do {
+                                      $self->logger->error("Error in callback for failed request: " . ($@ || 'unknown error'));
+                                  };
+                              }
+                          });
 }
 
 # Defined to prevent AUTOLOAD from trying to do this
