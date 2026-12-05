@@ -234,7 +234,14 @@ sub _connect_to_rabbit{
                              },
                              on_consume => sub {
                                  my $message = shift;
-                                 $dispatcher->handle_request($message);
+
+                                 # Always ack.  This channel uses prefetch_count=1 and
+                                 # no_ack=0, so a skipped ack stops RabbitMQ from
+                                 # delivering any further requests to this dispatcher.
+                                 eval { $dispatcher->handle_request($message); 1 } or do {
+                                     my $err = $@ || 'unknown error';
+                                     $self->logger->error("Error handling RabbitMQ request: $err");
+                                 };
                                  $self->channel->ack();
                              } );
 
@@ -352,11 +359,25 @@ sub handle_request{
     }
     
     #--- have the method do its thing;
-    $self->methods->{$method}->handle_request( $self->channel,
-                                               $reply_to,
-                                               $var->{'body'}->{'payload'},
-                                               $self->{'default_input_validators'},
-                                               $state);
+    my $ok = eval {
+        $self->methods->{$method}->handle_request( $self->channel,
+                                                   $reply_to,
+                                                   $var->{'body'}->{'payload'},
+                                                   $self->{'default_input_validators'},
+                                                   $state);
+        1;
+    };
+    if (!$ok) {
+        #--- the method (or its input handling) threw: tell the caller instead of
+        #--- leaving it to wait for its timeout
+        my $err = $@ || 'unknown error';
+        $err =~ s/\s+$//;
+        $self->_set_error("Exception handling method $method: $err");
+        eval { $self->_return_error($reply_to); 1 } or do {
+            $self->logger->error("Unable to send error reply for $method: " . ($@ || 'unknown error'));
+        };
+        return undef;
+    }
     #if it took a long time to call the method it is possible the anyevent
     #timer is now screwed up this will refresh it
     AnyEvent->now_update;

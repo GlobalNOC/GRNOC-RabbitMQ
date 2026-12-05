@@ -234,47 +234,62 @@ sub on_response_cb {
     my $self = shift;
     return  sub {
         my $var = shift;
-        my $body = $var->{body}->{payload};
-        
-        my $end = [gettimeofday];
-        
-        $self->logger->debug("on_response_cb callback args: " . Data::Dumper::Dumper($var));
-        $self->logger->debug("Pending Responses: " . Data::Dumper::Dumper($self->pending_responses));
-        
-        my $corr_id = $var->{header}->{correlation_id};
-        if (defined $self->{'pending_responses'}->{$corr_id}) {
-            $self->logger->debug("on_response_db callback result: " . $body);
-            $self->logger->debug("total time: " . tv_interval( $self->pending_responses->{$corr_id}->{'start'}, $end));
 
-            my $cb = $self->pending_responses->{$corr_id}{'cb'};
-
-            delete $self->pending_responses->{$corr_id}->{'cb'};
-            delete $self->pending_responses->{$corr_id}->{'timeout'};
-            delete $self->pending_responses->{$corr_id};
-
-            my $decoded_body;
-            eval {
-                $decoded_body = decode_json($body);
-            };
-
-            if(!defined($decoded_body)){
-                warn "Unable to decode JSON String: " . $body . "\n";
-                warn "JSON Parser error: " . $@ . "\n";
-                $self->logger->error("Unable to decode JSON String: " . $body);
-                $self->logger->error("JSON Parser error: " . $@);
-                $decoded_body = { error => "unable to decode JSON string: " . $body};
-            }
-
-            &$cb(decode_json($body));
-            #if the callback takes a long time to update the timers may get screwed up
-            #we update the now_update to update it
-            AnyEvent->now_update;
-        } else {
-            $self->logger->debug("I don't know what to do with corr_id: $corr_id");
-        }
+        # The delivery must be acked no matter what happens while handling it.
+        # This channel uses prefetch_count=1 and no_ack=0, so a single skipped
+        # ack stops RabbitMQ from delivering any further responses and every
+        # later request on this client times out.
+        eval { $self->_handle_response($var); 1 } or do {
+            my $err = $@ || 'unknown error';
+            $self->logger->error("Error handling RabbitMQ response: $err");
+        };
 
         $self->channel->ack();
     };
+}
+
+sub _handle_response {
+    my $self = shift;
+    my $var  = shift;
+
+    my $body = $var->{body}->{payload};
+
+    my $end = [gettimeofday];
+
+    $self->logger->debug("on_response_cb callback args: " . Data::Dumper::Dumper($var));
+    $self->logger->debug("Pending Responses: " . Data::Dumper::Dumper($self->pending_responses));
+
+    my $corr_id = $var->{header}->{correlation_id};
+    if (defined $corr_id && defined $self->{'pending_responses'}->{$corr_id}) {
+        $self->logger->debug("on_response_db callback result: " . $body);
+        $self->logger->debug("total time: " . tv_interval( $self->pending_responses->{$corr_id}->{'start'}, $end));
+
+        my $cb = $self->pending_responses->{$corr_id}{'cb'};
+
+        delete $self->pending_responses->{$corr_id}->{'cb'};
+        delete $self->pending_responses->{$corr_id}->{'timeout'};
+        delete $self->pending_responses->{$corr_id};
+
+        my $decoded_body;
+        eval {
+            $decoded_body = decode_json($body);
+        };
+
+        if(!defined($decoded_body)){
+            warn "Unable to decode JSON String: " . $body . "\n";
+            warn "JSON Parser error: " . $@ . "\n";
+            $self->logger->error("Unable to decode JSON String: " . $body);
+            $self->logger->error("JSON Parser error: " . $@);
+            $decoded_body = { error => "unable to decode JSON string: " . $body};
+        }
+
+        &$cb($decoded_body);
+        #if the callback takes a long time to update the timers may get screwed up
+        #we update the now_update to update it
+        AnyEvent->now_update;
+    } else {
+        $self->logger->debug("I don't know what to do with corr_id: " . (defined $corr_id ? $corr_id : 'undef'));
+    }
 }
 
 sub AUTOLOAD{
