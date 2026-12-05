@@ -195,14 +195,38 @@ sub _connect{
 
     my $cv = AnyEvent->condvar;
 
+    # Both outcomes must release the wait below, otherwise a failed bind blocks
+    # us here forever.
     $self->channel->bind_queue( exchange => $self->exchange,
                                 queue => $self->queue,
                                 routing_key => $self->queue,
                                 on_success => sub {
                                     $cv->send($self->queue);
+                                },
+                                on_failure => sub {
+                                    $self->logger->error("Unable to bind reply queue: "
+                                                         . GRNOC::RabbitMQ::failure_text(shift));
+                                    $cv->send(undef);
                                 });
-    
+
+    my $deadline;
+    if ($self->connect_timeout) {
+        $deadline = AnyEvent->timer( after => $self->connect_timeout,
+                                     cb => sub {
+                                         $self->logger->error("Timed out binding reply queue");
+                                         $cv->send(undef);
+                                     });
+    }
+
     my $cbq = $cv->recv();
+    undef $deadline;
+
+    if (!defined $cbq) {
+        # No reply queue means no way to receive responses
+        $self->_set_connected(0);
+        return;
+    }
+
     $self->_set_callback_queue($self->queue);
     
     $self->_set_consuming(1);

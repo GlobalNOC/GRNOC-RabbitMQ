@@ -492,14 +492,38 @@ sub register_method{
 
     $self->logger->debug("Binding $method_name to queue");
 
+    # Both outcomes must release the wait below, otherwise a failed bind (the
+    # channel closed, the exchange disappeared, ...) blocks us here forever.
     $self->channel->bind_queue( queue => $self->queue,
                                 exchange => $self->exchange,
                                 routing_key => $method_ref->get_name(),
                                 on_success => sub {
-                                    $cv->send();
+                                    $cv->send(1);
+                                },
+                                on_failure => sub {
+                                    $self->logger->error("Unable to bind $method_name to queue: "
+                                                         . GRNOC::RabbitMQ::failure_text(shift));
+                                    $cv->send(0);
                                 } );
 
-    $cv->recv;
+    my $deadline;
+    if ($self->connect_timeout) {
+        $deadline = AnyEvent->timer( after => $self->connect_timeout,
+                                     cb => sub {
+                                         $self->logger->error("Timed out binding $method_name to queue");
+                                         $cv->send(0);
+                                     } );
+    }
+
+    my $bound = $cv->recv;
+    undef $deadline;
+
+    if (!$bound) {
+        # Don't pretend to serve a method we could not bind
+        delete $self->methods->{$method_name};
+        return;
+    }
+
     return 1;
 }
 

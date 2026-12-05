@@ -131,6 +131,26 @@ sub connect_to_rabbit{
     return $ar;
 }
 
+=head2 failure_text
+
+Turns whatever an AnyEvent::RabbitMQ failure callback was given (a string, or a
+Net::AMQP close frame) into something readable for a log line.
+
+=cut
+sub failure_text{
+    my $why = shift;
+
+    return 'unknown reason' if !defined $why;
+
+    if (ref($why) && eval { $why->can('method_frame') } && $why->method_frame) {
+        my $frame = $why->method_frame;
+        my $text  = eval { $frame->reply_text };
+        return $text if defined $text && length $text;
+    }
+
+    return "$why";
+}
+
 =head2 on_read_failure
 
 =cut
