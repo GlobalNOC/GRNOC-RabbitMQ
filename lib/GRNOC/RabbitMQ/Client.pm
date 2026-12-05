@@ -256,13 +256,23 @@ sub _handle_response {
 
     my $end = [gettimeofday];
 
-    $self->logger->debug("on_response_cb callback args: " . Data::Dumper::Dumper($var));
-    $self->logger->debug("Pending Responses: " . Data::Dumper::Dumper($self->pending_responses));
+    # Perl evaluates the argument before debug() can look at the log level, so
+    # building these strings has to be guarded explicitly.  Dumping a reply
+    # payload (which can be megabytes) and the table of all in-flight requests
+    # for every reply makes the reply consumer a bottleneck.
+    my $debug = $self->logger->is_debug;
+
+    if ($debug) {
+        $self->logger->debug("on_response_cb callback args: " . Data::Dumper::Dumper($var));
+        $self->logger->debug("Pending Responses: " . Data::Dumper::Dumper($self->pending_responses));
+    }
 
     my $corr_id = $var->{header}->{correlation_id};
     if (defined $corr_id && defined $self->{'pending_responses'}->{$corr_id}) {
-        $self->logger->debug("on_response_db callback result: " . $body);
-        $self->logger->debug("total time: " . tv_interval( $self->pending_responses->{$corr_id}->{'start'}, $end));
+        if ($debug) {
+            $self->logger->debug("on_response_db callback result: " . $body);
+            $self->logger->debug("total time: " . tv_interval( $self->pending_responses->{$corr_id}->{'start'}, $end));
+        }
 
         my $cb = $self->pending_responses->{$corr_id}{'cb'};
 
@@ -325,7 +335,7 @@ sub AUTOLOAD{
     my @stuff = split('::', $name);
     $name = pop(@stuff);
     $self->logger->debug("Running name: " . $name . "\n");
-    $self->logger->debug("Params: " . Data::Dumper::Dumper(@_));
+    $self->logger->debug("Params: " . Data::Dumper::Dumper(@_)) if $self->logger->is_debug;
     my $params = {
         @_
     };
