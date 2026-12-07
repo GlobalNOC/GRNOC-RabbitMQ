@@ -79,10 +79,18 @@ sub connect_to_rabbit{
         durable => 0,
         exclusive => 0,
         type => undef,
+        heartbeat => undef,
+        connect_timeout => 0,
         @_
     );
 
     my $cv = AnyEvent->condvar;
+
+    # Heartbeat interval (seconds) to request from the broker.  If unset, the
+    # broker's own proposal is used (which is 0, i.e. none, if the broker is
+    # configured that way).
+    my %tune;
+    $tune{'heartbeat'} = $args{'heartbeat'} if defined $args{'heartbeat'};
 
     my $ar = AnyEvent::RabbitMQ->new->load_xml_spec()->connect(
         host => $args{'host'},
@@ -96,14 +104,51 @@ sub connect_to_rabbit{
         on_failure => $args{'on_failure'}(cv => $cv, obj => $args{'obj'}),
         on_read_failure => $args{'on_read_failure'}(cv => $cv, obj => $args{'obj'}),
         on_return  => $args{'on_return'}(cv => $cv, obj => $args{'obj'}),
-        on_close   => $args{'on_close'}(obj => $args{'obj'})
+        on_close   => $args{'on_close'}(obj => $args{'obj'}),
+        (%tune ? (tune => \%tune) : ()),
     );
 
+    # AnyEvent::RabbitMQ's timeout only covers the TCP connect.  A peer that
+    # accepts the connection but never answers the AMQP handshake (or any later
+    # setup step) would otherwise leave us blocked in recv() forever, so put a
+    # deadline on the whole setup.
+    my $deadline;
+    if ($args{'connect_timeout'}) {
+        $deadline = AnyEvent->timer(
+            after => $args{'connect_timeout'},
+            cb    => sub {
+                $args{'obj'}->logger->error("Timed out after " . $args{'connect_timeout'}
+                                            . "s setting up the RabbitMQ connection");
+                $cv->send(0);
+            });
+    }
+
     my $status = $cv->recv();
+    undef $deadline;
     if (!$status) {
         return;
     }
     return $ar;
+}
+
+=head2 failure_text
+
+Turns whatever an AnyEvent::RabbitMQ failure callback was given (a string, or a
+Net::AMQP close frame) into something readable for a log line.
+
+=cut
+sub failure_text{
+    my $why = shift;
+
+    return 'unknown reason' if !defined $why;
+
+    if (ref($why) && eval { $why->can('method_frame') } && $why->method_frame) {
+        my $frame = $why->method_frame;
+        my $text  = eval { $frame->reply_text };
+        return $text if defined $text && length $text;
+    }
+
+    return "$why";
 }
 
 =head2 on_read_failure
@@ -126,6 +171,12 @@ sub on_close_handler{
     return sub {
         my $obj = $params{'obj'};
         $obj->logger->error("Connection to RabbitMQ Closed");
+
+        # Without a channel the object cannot send or receive anything, even if
+        # the underlying connection is still open, so report it as disconnected.
+        $obj->_set_connected(0);
+        $obj->_fail_all_pending("Channel to RabbitMQ closed") if $obj->can('_fail_all_pending');
+
         if($obj->consuming){
             $obj->stop_consuming();
         }
@@ -143,6 +194,7 @@ sub on_client_close_handler{
         my $obj = $params{'obj'};
         $obj->logger->error("Connection to RabbitMQ Closed");
         $obj->_set_connected(0);
+        $obj->_fail_all_pending("Connection to RabbitMQ closed") if $obj->can('_fail_all_pending');
     };
 
 }

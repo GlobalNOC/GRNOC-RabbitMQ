@@ -94,6 +94,8 @@ main();
 =item exclusive
 =item exchange
 =item auto_reconnect
+=item heartbeat
+=item connect_timeout
 =item on_success
 =item on_failure
 =item on_read_failure
@@ -136,6 +138,8 @@ has arguments => (is => 'rwp', default => sub { return {} });
 has durable => (is => 'rwp', default => 0);
 has exchange => (is => 'rwp', required => 1);
 has auto_reconnect => (is => 'rw', default => 0);
+has heartbeat => (is => 'rwp');
+has connect_timeout => (is => 'rwp', default => 30);
 has on_success => (is => 'rwp', default => sub { return \&GRNOC::RabbitMQ::channel_creator }, required => 1);
 has on_failure => (is => 'rwp', default => sub { return \&GRNOC::RabbitMQ::on_failure_handler}, required => 1);
 has on_read_failure => (is => 'rwp', default => sub { return \&GRNOC::RabbitMQ::on_failure_handler}, required => 1);
@@ -197,6 +201,8 @@ sub _connect_to_rabbit{
         pass => $self->pass,
         vhost => $self->vhost,
         timeout => $self->timeout,
+        heartbeat => $self->heartbeat,
+        connect_timeout => $self->connect_timeout,
         prefetch_count => $self->prefetch_count,
         tls => 0,
         exchange => $self->exchange,
@@ -234,7 +240,14 @@ sub _connect_to_rabbit{
                              },
                              on_consume => sub {
                                  my $message = shift;
-                                 $dispatcher->handle_request($message);
+
+                                 # Always ack.  This channel uses prefetch_count=1 and
+                                 # no_ack=0, so a skipped ack stops RabbitMQ from
+                                 # delivering any further requests to this dispatcher.
+                                 eval { $dispatcher->handle_request($message); 1 } or do {
+                                     my $err = $@ || 'unknown error';
+                                     $self->logger->error("Error handling RabbitMQ request: $err");
+                                 };
                                  $self->channel->ack();
                              } );
 
@@ -303,7 +316,8 @@ sub _return_error{
     $rabbit_mq_connection->publish( exchange => $reply_to->{'exchange'},
 				    routing_key => $reply_to->{'routing_key'},
 				    header => {'correlation_id' => $reply_to->{'correlation_id'}},
-				    body => JSON::XS::encode_json(\%error));
+				    body => JSON::XS::encode_json(\%error),
+				    on_inactive => sub { $self->logger->error("RabbitMQ channel is flow-controlled, unable to send error reply"); });
     $rabbit_mq_connection->ack();
 }
 
@@ -352,11 +366,25 @@ sub handle_request{
     }
     
     #--- have the method do its thing;
-    $self->methods->{$method}->handle_request( $self->channel,
-                                               $reply_to,
-                                               $var->{'body'}->{'payload'},
-                                               $self->{'default_input_validators'},
-                                               $state);
+    my $ok = eval {
+        $self->methods->{$method}->handle_request( $self->channel,
+                                                   $reply_to,
+                                                   $var->{'body'}->{'payload'},
+                                                   $self->{'default_input_validators'},
+                                                   $state);
+        1;
+    };
+    if (!$ok) {
+        #--- the method (or its input handling) threw: tell the caller instead of
+        #--- leaving it to wait for its timeout
+        my $err = $@ || 'unknown error';
+        $err =~ s/\s+$//;
+        $self->_set_error("Exception handling method $method: $err");
+        eval { $self->_return_error($reply_to); 1 } or do {
+            $self->logger->error("Unable to send error reply for $method: " . ($@ || 'unknown error'));
+        };
+        return undef;
+    }
     #if it took a long time to call the method it is possible the anyevent
     #timer is now screwed up this will refresh it
     AnyEvent->now_update;
@@ -465,14 +493,38 @@ sub register_method{
 
     $self->logger->debug("Binding $method_name to queue");
 
+    # Both outcomes must release the wait below, otherwise a failed bind (the
+    # channel closed, the exchange disappeared, ...) blocks us here forever.
     $self->channel->bind_queue( queue => $self->queue,
                                 exchange => $self->exchange,
                                 routing_key => $method_ref->get_name(),
                                 on_success => sub {
-                                    $cv->send();
+                                    $cv->send(1);
+                                },
+                                on_failure => sub {
+                                    $self->logger->error("Unable to bind $method_name to queue: "
+                                                         . GRNOC::RabbitMQ::failure_text(shift));
+                                    $cv->send(0);
                                 } );
 
-    $cv->recv;
+    my $deadline;
+    if ($self->connect_timeout) {
+        $deadline = AnyEvent->timer( after => $self->connect_timeout,
+                                     cb => sub {
+                                         $self->logger->error("Timed out binding $method_name to queue");
+                                         $cv->send(0);
+                                     } );
+    }
+
+    my $bound = $cv->recv;
+    undef $deadline;
+
+    if (!$bound) {
+        # Don't pretend to serve a method we could not bind
+        delete $self->methods->{$method_name};
+        return;
+    }
+
     return 1;
 }
 

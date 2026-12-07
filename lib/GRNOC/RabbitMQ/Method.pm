@@ -509,7 +509,8 @@ sub _return_results{
         exchange => $reply_to->{'exchange'},
         routing_key => $reply_to->{'routing_key'},
         header => {'correlation_id' => $reply_to->{'correlation_id'}},
-        body => $json
+        body => $json,
+        on_inactive => sub { $self->{'logger'}->error("RabbitMQ channel is flow-controlled, unable to send reply"); },
     );
     $rabbit_mq_channel->ack();
 
@@ -559,7 +560,8 @@ sub _return_error{
         exchange => $reply_to->{'exchange'},
         routing_key => $reply_to->{'routing_key'},
         header => {'correlation_id' => $reply_to->{'correlation_id'}},
-        body => $json
+        body => $json,
+        on_inactive => sub { $self->{'logger'}->error("RabbitMQ channel is flow-controlled, unable to send error reply"); },
     );
     $rabbit_mq_channel->ack();
 }
